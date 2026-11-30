@@ -1,15 +1,15 @@
 # pdf-signer
 
-A local-only desktop app for signing PDFs with an image or drawn signature, in the spirit of Acrobat Reader's simple stamp flow. Files never leave your disk (your last signature is kept in the app's local data folder).
+A local-only desktop app for signing PDFs with an image or drawn signature, in the spirit of Acrobat Reader's simple stamp flow. Files never leave your disk (your last signature, signature placements, and working folder are kept in the app's local data folder).
 
-> **Status:** early development. You can open a PDF, import or draw a signature, place it on one page, and save the stamped PDF. Your last signature is remembered between launches. You can add several signatures (each on its own page) and undo. See [SPEC.md](SPEC.md) for the full spec.
+> **Status:** early development. You can open a PDF, import or draw a signature, place it on one or more pages, and save the stamped PDF. Your last signature, signature placements, and working folder are remembered between launches. You can add several signatures (each on its own page) and undo. See [SPEC.md](SPEC.md) for the full spec.
 
 ## Features (phase 1)
 
-- Open a PDF with a native file dialog and flip through its pages, with zoom and fit-width
+- Open a PDF with a native file dialog (starting in the last working directory) and flip through its pages, with zoom and fit-width
 - Import a PNG/JPG signature, or draw one with the mouse or trackpad
-- Drag and resize the signature on a page preview
-- Stamp it onto that one page and save, choosing each time between a new file (`<name>-signed.pdf`) or overwriting the original
+- Drag and resize the signature on a page preview, with placements remembered and restored between runs
+- Stamp signatures and save through a native save dialog defaulting to `<name>-signed.pdf` in the current working directory (with full folder browsing and overwrite support)
 
 Phase 2 will add certificate signing (PKCS#12 / `.p12` / `.pfx`).
 
