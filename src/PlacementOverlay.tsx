@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import type { Rect } from "./coords";
+import { MIN_PLACEMENT_SIZE } from "./state";
 
 interface Props {
   url: string;
@@ -10,11 +11,12 @@ interface Props {
   /** Displayed page size in points; the overlay is kept inside it. */
   bounds: { width: number; height: number };
   onChange: (rect: Rect) => void;
+  /** Called once when a drag or resize finishes with the final rect. */
+  onCommit?: (rect: Rect) => void;
 }
 
 type Corner = "nw" | "ne" | "sw" | "se";
 
-const MIN_SIZE = 12;
 const CORNERS: Corner[] = ["nw", "ne", "sw", "se"];
 
 interface Drag {
@@ -26,14 +28,16 @@ interface Drag {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-export default function PlacementOverlay({ url, rect, scale, bounds, onChange }: Props) {
+export default function PlacementOverlay({ url, rect, scale, bounds, onChange, onCommit }: Props) {
   const drag = useRef<Drag | null>(null);
+  const latestRect = useRef<Rect | null>(null);
   const aspect = rect.width / rect.height;
 
   function begin(kind: Drag["kind"], e: React.PointerEvent) {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     drag.current = { kind, startX: e.clientX, startY: e.clientY, origin: rect };
+    latestRect.current = null;
   }
 
   function move(e: React.PointerEvent) {
@@ -44,11 +48,13 @@ export default function PlacementOverlay({ url, rect, scale, bounds, onChange }:
     const o = d.origin;
 
     if (d.kind === "move") {
-      onChange({
+      const next: Rect = {
         ...o,
         x: clamp(o.x + dx, 0, bounds.width - o.width),
         y: clamp(o.y + dy, 0, bounds.height - o.height),
-      });
+      };
+      latestRect.current = next;
+      onChange(next);
       return;
     }
 
@@ -62,8 +68,8 @@ export default function PlacementOverlay({ url, rect, scale, bounds, onChange }:
 
     const maxW = sx === 1 ? bounds.width - ax : ax;
     const maxH = sy === 1 ? bounds.height - ay : ay;
-    let w = Math.max(MIN_SIZE, (px - ax) * sx);
-    let h = Math.max(MIN_SIZE, (py - ay) * sy);
+    let w = Math.max(MIN_PLACEMENT_SIZE, (px - ax) * sx);
+    let h = Math.max(MIN_PLACEMENT_SIZE, (py - ay) * sy);
 
     if (e.shiftKey) {
       // Shift = free resize.
@@ -73,11 +79,16 @@ export default function PlacementOverlay({ url, rect, scale, bounds, onChange }:
       w = Math.min(Math.max(w, h * aspect), maxW, maxH * aspect);
       h = w / aspect;
     }
-    onChange({ x: sx === 1 ? ax : ax - w, y: sy === 1 ? ay : ay - h, width: w, height: h });
+    const next: Rect = { x: sx === 1 ? ax : ax - w, y: sy === 1 ? ay : ay - h, width: w, height: h };
+    latestRect.current = next;
+    onChange(next);
   }
 
   function end() {
+    const committed = drag.current ? latestRect.current : null;
     drag.current = null;
+    latestRect.current = null;
+    if (committed) onCommit?.(committed);
   }
 
   return (

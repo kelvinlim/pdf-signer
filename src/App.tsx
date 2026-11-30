@@ -10,6 +10,13 @@ import {
   type Rect,
 } from "./coords";
 import { loadSignature, revokeSignature, type Signature } from "./signature";
+import {
+  defaultSavePath,
+  EMPTY_PERSISTED_STATE,
+  parentDir,
+  restorePlacementsForDoc,
+  type PersistedState,
+} from "./state";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 import "./App.css";
 
@@ -61,22 +68,59 @@ function App() {
   const [scale, setScale] = useState(1);
   const [error, setError] = useState<string | null>(null);
   const [signature, setSignature] = useState<Signature | null>(null);
+  const signatureRef = useRef<Signature | null>(null);
   const [padOpen, setPadOpen] = useState(false);
   const [pageGeom, setPageGeom] = useState<PageInfo | null>(null);
   const [placements, setPlacements] = useState<Placement[]>([]);
+  const placementsRef = useRef<Placement[]>([]);
   const nextPlacementId = useRef(1);
   /** Every signature object with a live object URL, so unused ones can be released. */
   const liveSignatures = useRef(new Set<Signature>());
   const [sourcePath, setSourcePath] = useState<string | null>(null);
-  const [saveChoiceOpen, setSaveChoiceOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const persistedRef = useRef<PersistedState>(EMPTY_PERSISTED_STATE);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const startupRef = useRef<Promise<void>>(Promise.resolve());
+  const userTouchedDirRef = useRef(false);
+  const userTouchedPlacementsRef = useRef(false);
+
+  function persistState(patch: Partial<PersistedState>) {
+    if (patch.lastWorkingDir !== undefined) userTouchedDirRef.current = true;
+    if (patch.placements !== undefined) userTouchedPlacementsRef.current = true;
+    const next: PersistedState = {
+      lastWorkingDir:
+        patch.lastWorkingDir !== undefined
+          ? patch.lastWorkingDir
+          : persistedRef.current.lastWorkingDir,
+      placements:
+        patch.placements !== undefined ? patch.placements : persistedRef.current.placements,
+    };
+    persistedRef.current = next;
+    saveQueueRef.current = saveQueueRef.current
+      .then(() => invoke<void>("save_app_state", { state: next }))
+      .catch(() => {
+        // Persistence errors shouldn't interrupt signing.
+      });
+  }
+
+  function updatePlacements(updater: (prev: Placement[]) => Placement[], persist = true) {
+    const next = updater(placementsRef.current);
+    placementsRef.current = next;
+    setPlacements(next);
+    if (persist) {
+      persistState({
+        placements: next.map((p) => ({ page: p.page, rect: p.rect })),
+      });
+    }
+  }
 
   /** Use `bytes` as the current signature; `remember` also keeps it for the next launch. */
   async function applySignature(bytes: Uint8Array, remember = true) {
     try {
       const next = await loadSignature(bytes);
       liveSignatures.current.add(next);
+      signatureRef.current = next;
       setSignature(next);
       setError(null);
       if (remember) {
@@ -98,6 +142,7 @@ function App() {
       setError(String(e));
       return;
     }
+    signatureRef.current = null;
     setSignature(null);
   }
 
@@ -111,15 +156,34 @@ function App() {
     }
   }, [signature, placements]);
 
-  // Restore the last-used signature from the previous session.
+  // Restore the last-used signature, working folder, and placements from the previous session.
   useEffect(() => {
-    (async () => {
-      try {
-        const bytes = new Uint8Array(await invoke<ArrayBuffer>("load_saved_signature"));
-        if (bytes.length > 0) await applySignature(bytes, false);
-      } catch {
-        // A missing or unreadable remembered signature just means starting empty.
-      }
+    startupRef.current = (async () => {
+      await Promise.all([
+        (async () => {
+          try {
+            const bytes = new Uint8Array(await invoke<ArrayBuffer>("load_saved_signature"));
+            if (bytes.length > 0) await applySignature(bytes, false);
+          } catch {
+            // A missing or unreadable remembered signature just means starting empty.
+          }
+        })(),
+        (async () => {
+          try {
+            const loaded = await invoke<PersistedState>("load_app_state");
+            persistedRef.current = {
+              lastWorkingDir: userTouchedDirRef.current
+                ? persistedRef.current.lastWorkingDir
+                : (loaded.lastWorkingDir ?? null),
+              placements: userTouchedPlacementsRef.current
+                ? persistedRef.current.placements
+                : (loaded.placements ?? []),
+            };
+          } catch {
+            // Missing or unreadable saved state just means starting fresh.
+          }
+        })(),
+      ]);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -135,8 +199,10 @@ function App() {
   }, []);
 
   async function importSignature() {
+    await startupRef.current;
     const path = await open({
       multiple: false,
+      defaultPath: persistedRef.current.lastWorkingDir ?? undefined,
       filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg"] }],
     });
     if (!path) return;
@@ -148,7 +214,7 @@ function App() {
     }
   }
 
-  async function loadPdf(path: string) {
+  async function loadPdf(path: string): Promise<PDFDocumentProxy> {
     const { getDocument } = await loadPdfjs();
     const bytes = await invoke<ArrayBuffer>("read_file", { path });
     const task = await getDocument(new Uint8Array(bytes));
@@ -165,49 +231,83 @@ function App() {
     setDoc(loaded);
     setSourcePath(path);
     setFileName(path.split(/[\\/]/).pop() ?? path);
-    setPlacements([]);
+    updatePlacements(() => [], false);
+    return loaded;
   }
 
   async function openPdf() {
+    await startupRef.current;
     const path = await open({
       multiple: false,
+      defaultPath: persistedRef.current.lastWorkingDir ?? undefined,
       filters: [{ name: "PDF", extensions: ["pdf"] }],
     });
     if (!path) return;
     setError(null);
     setNotice(null);
     try {
-      await loadPdf(path);
+      const loaded = await loadPdf(path);
+      const dir = parentDir(path);
+      if (dir) {
+        persistState({ lastWorkingDir: dir });
+      }
+      const currentSig = signatureRef.current;
+      const saved = persistedRef.current.placements;
+      if (currentSig && saved.length > 0) {
+        const restored = await restorePlacementsForDoc(saved, loaded.numPages, async (p) => {
+          const page = await loaded.getPage(p);
+          return displayedSize({ view: page.view as PageGeometry["view"], rotate: page.rotate });
+        });
+        if (restored.length > 0) {
+          updatePlacements(
+            () =>
+              restored.map((item) => ({
+                id: nextPlacementId.current++,
+                page: item.page,
+                rect: item.rect,
+                sig: currentSig,
+              })),
+            false,
+          );
+          setPageNum(Math.min(...restored.map((r) => r.page)));
+          const label =
+            restored.length === 1
+              ? "1 saved signature placement"
+              : `${restored.length} saved signature placements`;
+          setNotice(`Restored ${label}.`);
+          return;
+        }
+      }
       setPageNum(1);
     } catch (e) {
       setError(describeLoadError(e));
     }
   }
 
-  /** `mode` is asked of the user on every save; there is no remembered default. */
-  async function saveSigned(mode: "new" | "overwrite") {
-    setSaveChoiceOpen(false);
-    if (!sourcePath || !doc || placements.length === 0) return;
+  /** Always open a native Save dialog starting in the current working directory. */
+  async function saveSigned() {
+    const activePlacements = placementsRef.current;
+    if (!sourcePath || !doc || activePlacements.length === 0) return;
 
-    let dest: string | null = sourcePath;
-    if (mode === "new") {
-      const sep = sourcePath.includes("\\") ? "\\" : "/";
-      const dir = sourcePath.slice(0, sourcePath.lastIndexOf(sep) + 1);
-      const base = fileName.replace(/\.pdf$/i, "");
-      dest = await save({
-        defaultPath: `${dir}${base}-signed.pdf`,
-        filters: [{ name: "PDF", extensions: ["pdf"] }],
-      });
-      if (!dest) return;
-    }
+    const workingDir = persistedRef.current.lastWorkingDir ?? parentDir(sourcePath);
+    const dest = await save({
+      title: "Save signed PDF",
+      defaultPath: defaultSavePath(sourcePath, fileName, workingDir),
+      filters: [{ name: "PDF", extensions: ["pdf"] }],
+    });
+    if (!dest) return;
 
     setSaving(true);
     setError(null);
     try {
+      // Persist the stamped signature positions before reloading clears active overlays.
+      persistState({
+        placements: activePlacements.map((p) => ({ page: p.page, rect: p.rect })),
+      });
       // Placements are in zoom-independent displayed points, so convert each
       // with its own page's geometry at scale 1.
       const stamps = [];
-      for (const p of placements) {
+      for (const p of activePlacements) {
         const page = await doc.getPage(p.page);
         const r = screenRectToPdfRect(
           { view: page.view as PageGeometry["view"], rotate: page.rotate },
@@ -225,6 +325,10 @@ function App() {
         });
       }
       await invoke("save_stamped_pdf", { sourcePath, destPath: dest, stamps });
+      const destDir = parentDir(dest);
+      if (destDir) {
+        persistState({ lastWorkingDir: destDir });
+      }
       // Show the saved result so the user can see exactly what was written.
       await loadPdf(dest);
       setNotice(`Saved to ${dest}`);
@@ -304,35 +408,43 @@ function App() {
     // Nudge each new stamp on the same page so they don't hide one another.
     const nudge = pagePlacements.length * 16;
     setNotice(null);
-    setPlacements((prev) => [
-      ...prev,
-      {
-        id: nextPlacementId.current++,
-        page: pageNum,
-        sig: signature,
-        rect: {
-          width,
-          height,
-          x: Math.min((bounds.width - width) / 2 + nudge, bounds.width - width),
-          y: Math.min((bounds.height - height) / 2 + nudge, bounds.height - height),
+    updatePlacements(
+      (prev) => [
+        ...prev,
+        {
+          id: nextPlacementId.current++,
+          page: pageNum,
+          sig: signature,
+          rect: {
+            width,
+            height,
+            x: Math.min((bounds.width - width) / 2 + nudge, bounds.width - width),
+            y: Math.min((bounds.height - height) / 2 + nudge, bounds.height - height),
+          },
         },
-      },
-    ]);
+      ],
+      true,
+    );
   }
 
-  const undo = () => setPlacements((prev) => prev.slice(0, -1));
+  const undo = () => {
+    if (placementsRef.current.length === 0) return;
+    updatePlacements((prev) => prev.slice(0, -1), true);
+  };
 
   // Ctrl/Cmd+Z undoes the last added signature.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !padOpen && !saveChoiceOpen) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !padOpen) {
+        if (placementsRef.current.length === 0) return;
         e.preventDefault();
-        setPlacements((prev) => prev.slice(0, -1));
+        updatePlacements((prev) => prev.slice(0, -1), true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [padOpen, saveChoiceOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [padOpen]);
 
   /** Page numbers that will be stamped, with a count per page. */
   const pageCounts = [
@@ -407,8 +519,8 @@ function App() {
         {placements.length > 0 && (
           <>
             <button onClick={undo}>Undo</button>
-            <button onClick={() => setPlacements([])}>Remove all</button>
-            <button className="primary" disabled={saving} onClick={() => setSaveChoiceOpen(true)}>
+            <button onClick={() => updatePlacements(() => [], true)}>Remove all</button>
+            <button className="primary" disabled={saving} onClick={() => void saveSigned()}>
               {saving ? "Saving…" : "Apply & Save…"}
             </button>
           </>
@@ -433,7 +545,10 @@ function App() {
                 scale={scale}
                 bounds={bounds}
                 onChange={(rect) =>
-                  setPlacements((prev) => prev.map((q) => (q.id === p.id ? { ...q, rect } : q)))
+                  updatePlacements((prev) => prev.map((q) => (q.id === p.id ? { ...q, rect } : q)), false)
+                }
+                onCommit={(rect) =>
+                  updatePlacements((prev) => prev.map((q) => (q.id === p.id ? { ...q, rect } : q)), true)
                 }
               />
             ))}
@@ -444,25 +559,6 @@ function App() {
           {countLabel} will be stamped: {pageSummary}. Drag to move, corners to resize (Shift =
           free), Ctrl+Z to undo.
         </footer>
-      )}
-      {saveChoiceOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Save signed PDF">
-          <div className="modal">
-            <h2>Save signed PDF</h2>
-            <p>
-              {countLabel} will be added ({pageSummary}). Other pages are left unchanged. How do you
-              want to save?
-            </p>
-            <div className="modal-actions">
-              <button onClick={() => setSaveChoiceOpen(false)}>Cancel</button>
-              <span className="spacer" />
-              <button onClick={() => void saveSigned("overwrite")}>Overwrite original</button>
-              <button className="primary" onClick={() => void saveSigned("new")}>
-                Save as new file…
-              </button>
-            </div>
-          </div>
-        </div>
       )}
       {padOpen && (
         <SignaturePad
